@@ -181,18 +181,20 @@ unsafe fn table_rows<Row>(buf: &[u64], rows_offset: usize) -> &[Row] {
     std::slice::from_raw_parts(base.add(rows_offset).cast::<Row>(), declared.min(capacity))
 }
 
+/// 欄位名同時認兩種來源：language server RPC 用駝峰（`remainingFraction`），
+/// `agy -p "/quota" --output-format json` 用底線（`remaining_fraction`）。
 #[derive(Deserialize, Debug)]
 struct AntigravityQuotaBucket {
     window: Option<String>,
-    #[serde(rename = "remainingFraction")]
+    #[serde(rename = "remainingFraction", alias = "remaining_fraction")]
     remaining_fraction: Option<f64>,
-    #[serde(rename = "resetTime")]
+    #[serde(rename = "resetTime", alias = "reset_time")]
     reset_time: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize, Debug)]
 struct AntigravityQuotaGroup {
-    #[serde(rename = "displayName")]
+    #[serde(rename = "displayName", alias = "name")]
     display_name: Option<String>,
     buckets: Option<Vec<AntigravityQuotaBucket>>,
 }
@@ -334,25 +336,46 @@ fn pick_tightest(groups: &[ProviderUsageGroup], is_session: bool) -> Option<(f64
     best
 }
 
+/// 還沒開始計時的額度窗口，重置時間會給 Unix 紀元 `1970-01-01T00:00:00Z`（實測「Claude and GPT
+/// models」整組沒用過時就是這樣）。照原樣傳下去，前端倒數會算成過去時間，所以紀元以前一律當沒有。
+fn normalize_reset_time(value: Option<serde_json::Value>) -> Option<serde_json::Value> {
+    let value = value?;
+    if let Some(text) = value.as_str() {
+        if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(text) {
+            if parsed.timestamp() <= 0 {
+                return None;
+            }
+        }
+    }
+    Some(value)
+}
+
+/// 找到窗口卻沒有 remainingFraction 時當 0（額度用完）：兩種來源都會省略零值欄位，
+/// 用完的那一格就只剩 window 和 resetTime。沒有這個窗口才是真的沒資料。
+fn used_percent_of(bucket: Option<&AntigravityQuotaBucket>) -> Option<f64> {
+    bucket.and_then(|b| used_percent_from_fraction(b.remaining_fraction.unwrap_or(0.0)))
+}
+
 fn extract_antigravity_quota(summary: serde_json::Value, last_updated: String) -> Option<UsageSnapshot> {
     let summary_struct: AntigravityQuotaSummary = serde_json::from_value(summary).ok()?;
     let groups = summary_struct.response?.groups?;
+    snapshot_from_groups(groups, last_updated)
+}
 
+fn snapshot_from_groups(groups: Vec<AntigravityQuotaGroup>, last_updated: String) -> Option<UsageSnapshot> {
     let mut parsed_groups = Vec::new();
     for group in groups {
-        let label = group.display_name?;
+        let label = match group.display_name {
+            Some(label) => label,
+            None => continue,
+        };
         let buckets = group.buckets.unwrap_or_default();
 
         let five_hour = find_bucket(&buckets, "5h");
         let weekly = find_bucket(&buckets, "weekly");
 
-        let session_percent = five_hour.as_ref()
-            .and_then(|b| b.remaining_fraction)
-            .and_then(used_percent_from_fraction);
-
-        let weekly_percent = weekly.as_ref()
-            .and_then(|b| b.remaining_fraction)
-            .and_then(used_percent_from_fraction);
+        let session_percent = used_percent_of(five_hour.as_ref());
+        let weekly_percent = used_percent_of(weekly.as_ref());
 
         if session_percent.is_none() && weekly_percent.is_none() {
             continue;
@@ -362,13 +385,13 @@ fn extract_antigravity_quota(summary: serde_json::Value, last_updated: String) -
             label,
             session_percent,
             session_reset_at: if session_percent.is_some() {
-                five_hour.and_then(|b| b.reset_time)
+                normalize_reset_time(five_hour.and_then(|b| b.reset_time))
             } else {
                 None
             },
             weekly_percent,
             weekly_reset_at: if weekly_percent.is_some() {
-                weekly.and_then(|b| b.reset_time)
+                normalize_reset_time(weekly.and_then(|b| b.reset_time))
             } else {
                 None
             },
@@ -393,6 +416,186 @@ fn extract_antigravity_quota(summary: serde_json::Value, last_updated: String) -
         health: Some(ProviderHealth::Available),
         groups: Some(parsed_groups),
     })
+}
+
+// ── agy CLI 退路 ────────────────────────────────────────────────────────────
+// agy 1.5.x 起自帶的 loopback server 也要求 X-Codeium-Csrf-Token，而 token 不在命令列上，
+// 上面的 RPC 探測對純 agy CLI 只會拿到 401。官方給的唯讀出口是 print mode 的 `/quota`：
+// `agy -p "/quota" --output-format json` 約 3 秒，回傳跟 RPC 同一份分組額度，
+// 不用 agy 開著，只要裝了、登入過。
+
+/// agy 從 1.1.11 起，`-p "/quota"` 在本機直接回答，不開 agent 對話、不花額度、不留對話紀錄。
+/// 更舊的版本會把 "/quota" 當成一般提問丟給模型，每輪都燒額度，所以先擋版本。
+const MIN_AGY_PRINT_QUOTA_VERSION: (u64, u64, u64) = (1, 1, 11);
+const AGY_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
+const AGY_QUOTA_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// CLI 退路的開關。None＝還沒確認版本；Some(true)＝可用；Some(false)＝版本太舊，
+/// 或回了不像唯讀指令的結果。關掉後這次執行期間不再叫，寧可顯示「無法取得」，
+/// 也不要每 5 分鐘替使用者開一輪對話燒額度。
+static AGY_CLI_ALLOWED: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+
+fn agy_cli_allowed() -> Option<bool> {
+    *AGY_CLI_ALLOWED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn set_agy_cli_allowed(allowed: bool) {
+    *AGY_CLI_ALLOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(allowed);
+}
+
+/// 定位 agy 執行檔。開機自啟或從檔案總管開的 GUI 程式，PATH 不一定有 agy，
+/// 所以先找官方安裝位置 `%LOCALAPPDATA%\agy\bin\agy.exe`，再掃 PATH。
+fn find_agy_command() -> Option<std::path::PathBuf> {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let candidate = std::path::Path::new(&local).join("agy").join("bin").join("agy.exe");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("agy.exe"))
+        .find(|candidate| candidate.is_file())
+}
+
+/// 從 `agy --version` 的輸出（例如 `1.5.18`）取出版本號。
+fn parse_agy_version(text: &str) -> Option<(u64, u64, u64)> {
+    text.split_whitespace().find_map(|token| {
+        let token = token.trim_start_matches(['v', 'V']);
+        let mut parts = token.split('.');
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts.next()?.parse().ok()?;
+        let patch: String = parts.next()?.chars().take_while(|c| c.is_ascii_digit()).collect();
+        Some((major, minor, patch.parse().ok()?))
+    })
+}
+
+fn agy_command(agy: &std::path::Path) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(agy);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true); // 逾時丟掉 future 時一併收掉 agy，不會越堆越多
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
+/// 第一次用 CLI 退路前確認版本；確認過就記住結果。叫不動 `--version` 時不記，下輪再試。
+async fn ensure_agy_cli_supported(agy: &std::path::Path) -> anyhow::Result<()> {
+    match agy_cli_allowed() {
+        Some(true) => return Ok(()),
+        Some(false) => return Err(anyhow::anyhow!("agy CLI quota fallback disabled for this session")),
+        None => {}
+    }
+
+    let output = tokio::time::timeout(AGY_VERSION_TIMEOUT, agy_command(agy).arg("--version").output())
+        .await
+        .map_err(|_| anyhow::anyhow!("agy --version timed out"))??;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let version = parse_agy_version(&stdout)
+        .ok_or_else(|| anyhow::anyhow!("cannot parse agy version from {:?}", stdout.trim()))?;
+
+    let supported = version >= MIN_AGY_PRINT_QUOTA_VERSION;
+    set_agy_cli_allowed(supported);
+    if supported {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!("agy {}.{}.{} is older than 1.1.11 and has no read-only /quota", version.0, version.1, version.2))
+    }
+}
+
+#[derive(Deserialize, Debug)]
+struct AgyPrintResult {
+    status: Option<String>,
+    num_turns: Option<u64>,
+    command: Option<AgyPrintCommand>,
+}
+
+#[derive(Deserialize, Debug)]
+struct AgyPrintCommand {
+    name: Option<String>,
+    data: Option<AgyUsageData>,
+}
+
+#[derive(Deserialize, Debug)]
+struct AgyUsageData {
+    groups: Option<Vec<AntigravityQuotaGroup>>,
+}
+
+#[derive(Debug)]
+enum AgyQuotaError {
+    /// agy 把 "/quota" 當成一般提問跑了 agent 對話。退路要整個關掉，免得每輪燒額度。
+    RanAgentTurn,
+    Other(anyhow::Error),
+}
+
+/// 解析 `agy -p "/quota" --output-format json` 的輸出。stdout 正常只有一行 JSON；
+/// 萬一前面混了別的字，退一步找最後一行 JSON。
+fn parse_agy_quota_output(stdout: &str, last_updated: String) -> Result<UsageSnapshot, AgyQuotaError> {
+    let trimmed = stdout.trim();
+    let result: AgyPrintResult = serde_json::from_str(trimmed)
+        .or_else(|first_err| {
+            trimmed
+                .lines()
+                .rev()
+                .find(|line| line.trim_start().starts_with('{'))
+                .ok_or(first_err)
+                .and_then(serde_json::from_str)
+        })
+        .map_err(|e| AgyQuotaError::Other(anyhow::anyhow!("agy quota output is not JSON: {}", e)))?;
+
+    let is_read_only_answer = result.num_turns == Some(0)
+        && result.command.as_ref().and_then(|c| c.name.as_deref()) == Some("usage");
+    if !is_read_only_answer {
+        return Err(if result.num_turns.unwrap_or(0) > 0 {
+            AgyQuotaError::RanAgentTurn
+        } else {
+            AgyQuotaError::Other(anyhow::anyhow!("agy quota answered without usage data (status {:?})", result.status))
+        });
+    }
+
+    if result.status.as_deref() != Some("SUCCESS") {
+        return Err(AgyQuotaError::Other(anyhow::anyhow!("agy quota status {:?}", result.status)));
+    }
+
+    let groups = result
+        .command
+        .and_then(|c| c.data)
+        .and_then(|d| d.groups)
+        .ok_or_else(|| AgyQuotaError::Other(anyhow::anyhow!("agy quota has no groups")))?;
+    snapshot_from_groups(groups, last_updated)
+        .ok_or_else(|| AgyQuotaError::Other(anyhow::anyhow!("agy quota groups have no 5h or weekly window")))
+}
+
+async fn snapshot_from_agy_cli() -> anyhow::Result<UsageSnapshot> {
+    let agy = find_agy_command().ok_or_else(|| anyhow::anyhow!("agy CLI not installed"))?;
+    ensure_agy_cli_supported(&agy).await?;
+
+    let output = tokio::time::timeout(
+        AGY_QUOTA_TIMEOUT,
+        agy_command(&agy)
+            // --log-file NUL：每次 print mode 預設會在 ~/.gemini/antigravity-cli/log 多開一個 log 檔
+            .args(["-p", "/quota", "--output-format", "json", "--log-file", "NUL"])
+            .output(),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("agy -p /quota timed out"))??;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    match parse_agy_quota_output(&stdout, Utc::now().to_rfc3339()) {
+        Ok(snapshot) => Ok(snapshot),
+        Err(AgyQuotaError::RanAgentTurn) => {
+            set_agy_cli_allowed(false);
+            Err(anyhow::anyhow!("agy treated /quota as a prompt; CLI quota fallback disabled"))
+        }
+        Err(AgyQuotaError::Other(e)) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            Err(e.context(format!("agy exit {:?}, stderr: {}", output.status.code(), stderr.trim())))
+        }
+    }
 }
 
 #[async_trait]
@@ -442,7 +645,10 @@ impl Provider for AntigravityProvider {
             }
         }
 
-        Err(anyhow::anyhow!("No logged-in Antigravity language server found"))
+        // IDE 沒開、或只有要 CSRF 的 agy CLI 在跑：改問 agy 的唯讀 /quota。
+        snapshot_from_agy_cli()
+            .await
+            .map_err(|e| e.context("No logged-in Antigravity language server found; agy CLI fallback failed"))
     }
 }
 
@@ -616,5 +822,110 @@ mod tests {
         assert_eq!(snap.session_reset_at.as_ref().unwrap().as_str().unwrap(), "2026-06-19T15:57:12Z");
         assert!((snap.weekly_percent - 3.604984).abs() < 1e-4);
         assert_eq!(snap.weekly_reset_at.as_ref().unwrap().as_str().unwrap(), "2026-06-22T06:32:23Z");
+    }
+
+    /// 2026-11-27 agy 1.5.18 實機輸出（`agy -p "/quota" --output-format json`），description 欄位縮短。
+    const AGY_QUOTA_FIXTURE: &str = r#"{"conversation_id":"","status":"SUCCESS","response":"Gemini Models\tWeekly Limit Remaining\t98%\t2026-12-04T11:20:55Z\n","duration_seconds":0,"num_turns":0,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0},"command":{"name":"usage","data":{"description":"Within each group, models share a weekly limit and a 5-hour limit.","groups":[{"name":"Gemini Models","description":"Models within this group: Gemini 4 Neon","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","description":"You have used some of your weekly limit.","window":"weekly","remaining_fraction":0.9814301133155823,"reset_time":"2026-12-04T11:20:55Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","description":"You have used some of your 5-hour limit.","window":"5h","remaining_fraction":0.9782804250717163,"reset_time":"2026-11-27T16:20:55Z"}]},{"name":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5","buckets":[{"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"},{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}"#;
+
+    #[test]
+    fn agy_cli_quota_output_maps_groups_and_windows() {
+        let snap = parse_agy_quota_output(AGY_QUOTA_FIXTURE, "2026-11-27T12:20:00Z".to_string()).unwrap();
+        assert_eq!(snap.provider, ProviderId::Antigravity);
+        assert_eq!(snap.health, Some(ProviderHealth::Available));
+
+        let groups = snap.groups.unwrap();
+        assert_eq!(groups.len(), 2);
+
+        let gemini = groups.iter().find(|g| g.label == "Gemini Models").unwrap();
+        assert!((gemini.session_percent.unwrap() - 2.171957).abs() < 1e-4);
+        assert_eq!(gemini.session_reset_at.as_ref().unwrap().as_str().unwrap(), "2026-11-27T16:20:55Z");
+        assert!((gemini.weekly_percent.unwrap() - 1.856989).abs() < 1e-4);
+        assert_eq!(gemini.weekly_reset_at.as_ref().unwrap().as_str().unwrap(), "2026-12-04T11:20:55Z");
+
+        // 沒用過的那組：已用 0%，重置時間是紀元 1970，要變成「沒有」，不能讓前端倒數到過去
+        let claude_gpt = groups.iter().find(|g| g.label == "Claude and GPT models").unwrap();
+        assert_eq!(claude_gpt.session_percent, Some(0.0));
+        assert_eq!(claude_gpt.weekly_percent, Some(0.0));
+        assert!(claude_gpt.session_reset_at.is_none());
+        assert!(claude_gpt.weekly_reset_at.is_none());
+
+        // 整體取最緊的那組
+        assert!((snap.session_percent - 2.171957).abs() < 1e-4);
+        assert_eq!(snap.session_reset_at.as_ref().unwrap().as_str().unwrap(), "2026-11-27T16:20:55Z");
+    }
+
+    #[test]
+    fn agy_cli_quota_output_survives_leading_noise() {
+        let noisy = format!("warning: something\n{}\n", AGY_QUOTA_FIXTURE);
+        assert!(parse_agy_quota_output(&noisy, "t".to_string()).is_ok());
+    }
+
+    #[test]
+    fn agy_cli_quota_output_detects_agent_turn() {
+        // 2026-11-27 實測：prompt 不是剛好 "/quota" 時，agy 開了一輪對話（num_turns 1、沒有 command）
+        let ran_turn = r#"{"conversation_id":"00000000","status":"SUCCESS","response":"","num_turns":1,"usage":{"total_tokens":14976}}"#;
+        assert!(matches!(parse_agy_quota_output(ran_turn, "t".to_string()), Err(AgyQuotaError::RanAgentTurn)));
+    }
+
+    #[test]
+    fn agy_cli_quota_output_rejects_other_commands_and_errors() {
+        let other_command = r#"{"status":"SUCCESS","num_turns":0,"command":{"name":"credits","data":{}}}"#;
+        assert!(matches!(parse_agy_quota_output(other_command, "t".to_string()), Err(AgyQuotaError::Other(_))));
+
+        let failed = r#"{"status":"ERROR","num_turns":0,"command":{"name":"usage"}}"#;
+        assert!(matches!(parse_agy_quota_output(failed, "t".to_string()), Err(AgyQuotaError::Other(_))));
+
+        assert!(matches!(parse_agy_quota_output("", "t".to_string()), Err(AgyQuotaError::Other(_))));
+    }
+
+    #[test]
+    fn exhausted_window_without_fraction_counts_as_fully_used() {
+        // 零值欄位會被省略：用完的那格只剩 window 和 reset_time
+        let groups: Vec<AntigravityQuotaGroup> = serde_json::from_str(
+            r#"[{"name":"Gemini Models","buckets":[
+                {"window":"5h","reset_time":"2026-11-27T16:20:55Z"},
+                {"window":"weekly","remaining_fraction":0.4,"reset_time":"2026-12-04T11:20:55Z"}
+            ]}]"#,
+        )
+        .unwrap();
+        let snap = snapshot_from_groups(groups, "t".to_string()).unwrap();
+        let gemini = &snap.groups.unwrap()[0];
+        assert_eq!(gemini.session_percent, Some(100.0));
+        assert_eq!(gemini.session_reset_at.as_ref().unwrap().as_str().unwrap(), "2026-11-27T16:20:55Z");
+        assert!((gemini.weekly_percent.unwrap() - 60.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn group_without_any_window_is_skipped() {
+        let groups: Vec<AntigravityQuotaGroup> =
+            serde_json::from_str(r#"[{"name":"Empty","buckets":[{"window":"daily","remaining_fraction":0.5}]}]"#).unwrap();
+        assert!(snapshot_from_groups(groups, "t".to_string()).is_none());
+    }
+
+    #[test]
+    fn agy_version_parsing_and_gate() {
+        assert_eq!(parse_agy_version("1.5.18\n"), Some((1, 5, 18)));
+        assert_eq!(parse_agy_version("agy v1.1.11-beta"), Some((1, 1, 11)));
+        assert_eq!(parse_agy_version("garbage"), None);
+        assert!((1, 5, 18) >= MIN_AGY_PRINT_QUOTA_VERSION);
+        assert!((1, 1, 11) >= MIN_AGY_PRINT_QUOTA_VERSION);
+        assert!((1, 1, 10) < MIN_AGY_PRINT_QUOTA_VERSION);
+        assert!((1, 0, 99) < MIN_AGY_PRINT_QUOTA_VERSION);
+    }
+
+    /// 真機：跑一次 agy CLI 退路。沒裝 agy 的機器直接略過；有裝就必須拿到額度。
+    #[tokio::test]
+    async fn agy_cli_fallback_live() {
+        if find_agy_command().is_none() {
+            println!("agy not installed, skipped");
+            return;
+        }
+        let snap = snapshot_from_agy_cli().await.expect("agy CLI fallback should return quota");
+        let groups = snap.groups.unwrap();
+        println!("agy CLI groups: {}", groups.len());
+        for g in &groups {
+            println!("  {}: 5h {:?}% reset {:?} | weekly {:?}% reset {:?}", g.label, g.session_percent, g.session_reset_at, g.weekly_percent, g.weekly_reset_at);
+        }
+        assert!(!groups.is_empty());
     }
 }
