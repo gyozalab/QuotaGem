@@ -488,6 +488,63 @@ fn set_agy_cli_allowed(allowed: bool) {
     *AGY_CLI_ALLOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(allowed);
 }
 
+/// 兩次 `agy -p "/quota"` 之間至少隔多久。agy 每跑一次就把 `~/.gemini/config/mcp_config.json`
+/// 裡的 MCP 伺服器全部啟動一遍（2026-11-29 實測 agy 1.5.20：一次 45 個子孫程序，標了 disabled 的也照開，
+/// `--settings` 沒有能關掉 MCP 的鍵），跟著 5 分鐘刷新走等於每 5 分鐘爆一次程序。
+/// 額度窗口是 5 小時與每週，30 分鐘的新鮮度夠用；成功與失敗都記，免得 agy 登出或逾時時照樣每輪重撞。
+const AGY_CLI_MIN_INTERVAL: Duration = Duration::from_secs(30 * 60);
+
+enum AgyCliOutcome {
+    Ok(UsageSnapshot),
+    Failed(String),
+}
+
+struct AgyCliCache {
+    at: std::time::Instant,
+    outcome: AgyCliOutcome,
+}
+
+/// 用 tokio 的鎖、而且跨過整個 CLI 呼叫都拿著：啟動時兩個面板同時初次載入，
+/// 第二個會等第一個跑完直接拿快取，不會同時叫兩次 agy。
+static AGY_CLI_CACHE: tokio::sync::Mutex<Option<AgyCliCache>> = tokio::sync::Mutex::const_new(None);
+
+/// 使用者按了「重新整理用量」：下一次 CLI 退路不看節流，直接重抓。
+static AGY_CLI_FORCE_NEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn request_fresh_agy_quota() {
+    AGY_CLI_FORCE_NEXT.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// 上次 CLI 結果還能不能沿用。純函式，時間由呼叫端給，方便測試。
+fn should_reuse_agy_cli(last_at: Option<std::time::Instant>, now: std::time::Instant, force: bool) -> bool {
+    !force && last_at.is_some_and(|at| now.saturating_duration_since(at) < AGY_CLI_MIN_INTERVAL)
+}
+
+/// 有節流的 CLI 退路。沿用的快照保留原本的 `last_updated`，面板看得到資料實際多舊。
+async fn snapshot_from_agy_cli_throttled() -> anyhow::Result<UsageSnapshot> {
+    let mut cache = AGY_CLI_CACHE.lock().await;
+    let force = AGY_CLI_FORCE_NEXT.swap(false, std::sync::atomic::Ordering::SeqCst);
+    let now = std::time::Instant::now();
+    if should_reuse_agy_cli(cache.as_ref().map(|c| c.at), now, force) {
+        if let Some(c) = cache.as_ref() {
+            return match &c.outcome {
+                AgyCliOutcome::Ok(snap) => Ok(snap.clone()),
+                AgyCliOutcome::Failed(msg) => Err(anyhow::anyhow!("{} (agy CLI 30 分鐘內不重試)", msg)),
+            };
+        }
+    }
+
+    let result = snapshot_from_agy_cli().await;
+    *cache = Some(AgyCliCache {
+        at: now,
+        outcome: match &result {
+            Ok(snap) => AgyCliOutcome::Ok(snap.clone()),
+            Err(e) => AgyCliOutcome::Failed(format!("{:#}", e)),
+        },
+    });
+    result
+}
+
 /// 定位 agy 執行檔。開機自啟或從檔案總管開的 GUI 程式，PATH 不一定有 agy，
 /// 所以先找官方安裝位置 `%LOCALAPPDATA%\agy\bin\agy.exe`，再掃 PATH。
 fn find_agy_command() -> Option<std::path::PathBuf> {
@@ -657,7 +714,8 @@ impl Provider for AntigravityProvider {
                 _ => continue,
             };
 
-            // IDE 端從命令列的 --csrf_token 取得；agy CLI 端沒有此旗標，csrf 留空即可（server 不驗）。
+            // IDE 端從命令列的 --csrf_token 取得。沒有 token 的候選（只剩 language_server.exe）csrf 留空照試，
+            // 被 401 拒絕就交給下方的 CLI 退路；純 agy CLI 已在候選階段排除。
             let csrf = extract_csrf(cmd_line).unwrap_or_default();
 
             let ports_val = match proc.ports {
@@ -674,8 +732,8 @@ impl Provider for AntigravityProvider {
             }
         }
 
-        // IDE 沒開、或只有要 CSRF 的 agy CLI 在跑：改問 agy 的唯讀 /quota。
-        snapshot_from_agy_cli()
+        // IDE 沒開、或只有要 CSRF 的 agy CLI 在跑：改問 agy 的唯讀 /quota（有 30 分鐘節流）。
+        snapshot_from_agy_cli_throttled()
             .await
             .map_err(|e| e.context("No logged-in Antigravity language server found; agy CLI fallback failed"))
     }
@@ -684,6 +742,22 @@ impl Provider for AntigravityProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agy_cli_throttle_reuses_within_interval_only() {
+        let t0 = std::time::Instant::now();
+        // 沒抓過：一定要叫
+        assert!(!should_reuse_agy_cli(None, t0, false));
+        // 剛抓過：沿用
+        assert!(should_reuse_agy_cli(Some(t0), t0 + Duration::from_secs(60), false));
+        assert!(should_reuse_agy_cli(Some(t0), t0 + AGY_CLI_MIN_INTERVAL - Duration::from_secs(1), false));
+        // 滿 30 分鐘：重抓
+        assert!(!should_reuse_agy_cli(Some(t0), t0 + AGY_CLI_MIN_INTERVAL, false));
+        // 使用者按重新整理：不管多新都重抓
+        assert!(!should_reuse_agy_cli(Some(t0), t0 + Duration::from_secs(1), true));
+        // 時鐘倒退（不該發生）時 saturating 成 0，視為剛抓過
+        assert!(should_reuse_agy_cli(Some(t0 + Duration::from_secs(5)), t0, false));
+    }
 
     #[tokio::test]
     async fn test_antigravity_provider_live() {

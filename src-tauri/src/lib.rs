@@ -272,6 +272,8 @@ async fn _test_simulate_save(app: tauri::AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 async fn refresh_usage(app: tauri::AppHandle) -> Result<(), String> {
+  // 手動重新整理要拿到最新數字，略過 agy CLI 退路的 30 分鐘節流。
+  providers::antigravity::request_fresh_agy_quota();
   windows::broadcast_refresh(&app).map_err(|error| error.to_string())
 }
 
