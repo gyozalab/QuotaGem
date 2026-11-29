@@ -14,11 +14,12 @@ struct DiscoveredProcess {
     ports: Option<serde_json::Value>,
 }
 
-/// 候選程序判斷，比照舊腳本：命令列含 `--csrf_token`（IDE 的 language server），
-/// 或名稱是 `agy.exe`／`language_server.exe`。PowerShell 的 `-match`／`-eq` 不分大小寫，這裡也一樣。
+/// 候選程序判斷：只認命令列含 `--csrf_token`（IDE 的 language server）或 `language_server.exe`。
+/// 刻意排除無 `--csrf_token` 的 `agy.exe`：agy 1.5+ 的本機埠強制驗未公開的 CSRF token（必回 401），
+/// 且 `agy.exe` 是前台 TUI，探測其內部埠若發生協定不匹配會把 Go `TLS handshake error` 直接印到使用者終端機畫面；
+/// 純 `agy` CLI 情境統一交給下方的唯讀 `agy -p "/quota"` 退路。
 fn is_antigravity_candidate(name: &str, command_line: &str) -> bool {
-    name.eq_ignore_ascii_case("agy.exe")
-        || name.eq_ignore_ascii_case("language_server.exe")
+    name.eq_ignore_ascii_case("language_server.exe")
         || command_line.to_ascii_lowercase().contains("--csrf_token")
 }
 
@@ -209,6 +210,22 @@ struct AntigravityQuotaSummaryResponse {
     groups: Option<Vec<AntigravityQuotaGroup>>,
 }
 
+/// 單次 RPC 呼叫的三態結果，用來區分「協定正確但被 HTTP 層拒絕」與「連線／TLS 握手失敗」。
+enum RpcOutcome {
+    /// 收到 2xx 且成功解析 JSON。
+    Success(serde_json::Value),
+    /// 已完成 HTTP(S) 通訊並收到非 2xx（如 401）或非 JSON 回應；
+    /// 代表該連接埠的傳輸協定已吻合，不可再降級改用明文 `http` 重撞同一個 HTTPS 埠。
+    HttpRejected,
+    /// 連線或 TLS 握手失敗（例如拿 `https` 連到明文 HTTP 埠），可改試下一個 scheme。
+    TransportError,
+}
+
+/// 探測順序永遠先 `https` 再 `http`：
+/// - 對 Go HTTPS 埠送明文 `http` 會觸發伺服器端印出 `http: TLS handshake error ... client sent an HTTP request to an HTTPS server`；
+/// - 反之對 Go 明文 HTTP 埠送 TLS ClientHello 只會靜默回 400、不印 stderr 錯誤，且客戶端拿到 `TransportError` 後仍可退回 `http`。
+const RPC_SCHEMES: &[&str] = &["https", "http"];
+
 pub struct AntigravityProvider {
     client: reqwest::Client,
 }
@@ -223,7 +240,7 @@ impl AntigravityProvider {
         Self { client }
     }
 
-    async fn post_rpc(&self, port: u16, scheme: &str, csrf: &str, method: &str) -> Option<serde_json::Value> {
+    async fn post_rpc(&self, port: u16, scheme: &str, csrf: &str, method: &str) -> RpcOutcome {
         let url = format!(
             "{}://127.0.0.1:{}/exa.language_server_pb.LanguageServerService/{}",
             scheme, port, method
@@ -232,7 +249,7 @@ impl AntigravityProvider {
             .header("Content-Type", "application/json")
             .header("Connect-Protocol-Version", "1");
         // IDE 的 language_server.exe 會用 --csrf_token 開 server 並要求此 header；
-        // agy CLI 自帶的 loopback server 不帶 csrf、也不驗此 header，故 csrf 為空時省略。
+        // csrf 為空時省略。
         if !csrf.is_empty() {
             req = req.header("X-Codeium-Csrf-Token", csrf);
         }
@@ -244,13 +261,41 @@ impl AntigravityProvider {
         match res {
             Ok(response) => {
                 if response.status().is_success() {
-                    response.json::<serde_json::Value>().await.ok()
+                    match response.json::<serde_json::Value>().await {
+                        Ok(json) => RpcOutcome::Success(json),
+                        Err(_) => RpcOutcome::HttpRejected,
+                    }
                 } else {
-                    None
+                    RpcOutcome::HttpRejected
                 }
             }
-            Err(_) => None,
+            Err(_) => RpcOutcome::TransportError,
         }
+    }
+
+    async fn probe_port(&self, port: u16, csrf: &str) -> Option<UsageSnapshot> {
+        for scheme in RPC_SCHEMES {
+            let status = match self.post_rpc(port, scheme, csrf, "GetUserStatus").await {
+                RpcOutcome::Success(val) => val,
+                RpcOutcome::HttpRejected => break,
+                RpcOutcome::TransportError => continue,
+            };
+
+            if !is_logged_in(&status) {
+                break;
+            }
+
+            if let RpcOutcome::Success(sum_val) =
+                self.post_rpc(port, scheme, csrf, "RetrieveUserQuotaSummary").await
+            {
+                let last_updated = Utc::now().to_rfc3339();
+                if let Some(snap) = extract_antigravity_quota(sum_val, last_updated) {
+                    return Some(snap);
+                }
+            }
+            break;
+        }
+        None
     }
 }
 
@@ -623,24 +668,8 @@ impl Provider for AntigravityProvider {
             let ports = extract_ports(ports_val);
 
             for port in ports {
-                for scheme in &["http", "https"] {
-                    let status_val = self.post_rpc(port, scheme, &csrf, "GetUserStatus").await;
-                    let status = match status_val {
-                        Some(ref val) => val,
-                        None => continue,
-                    };
-
-                    if !is_logged_in(status) {
-                        continue;
-                    }
-
-                    let summary = self.post_rpc(port, scheme, &csrf, "RetrieveUserQuotaSummary").await;
-                    if let Some(sum_val) = summary {
-                        let last_updated = Utc::now().to_rfc3339();
-                        if let Some(snap) = extract_antigravity_quota(sum_val, last_updated) {
-                            return Ok(snap);
-                        }
-                    }
+                if let Some(snap) = self.probe_port(port, &csrf).await {
+                    return Ok(snap);
                 }
             }
         }
@@ -688,11 +717,43 @@ mod tests {
     }
 
     #[test]
-    fn candidate_matches_agy_and_language_server_by_name() {
-        assert!(is_antigravity_candidate("agy.exe", r"C:\tools\agy.exe"));
-        assert!(is_antigravity_candidate("AGY.EXE", ""));
+    fn candidate_matches_language_server_and_skips_bare_agy_tui() {
         assert!(is_antigravity_candidate("language_server.exe", "language_server.exe --port 1234"));
         assert!(is_antigravity_candidate("Language_Server.exe", ""));
+        // 無 --csrf_token 的 agy.exe 走 CLI `/quota` 退路，不進埠探測以免污染前台 TUI stderr
+        assert!(!is_antigravity_candidate("agy.exe", r"C:\tools\agy.exe"));
+        assert!(!is_antigravity_candidate("AGY.EXE", ""));
+        // 若未來命令列帶 --csrf_token 仍可命中
+        assert!(is_antigravity_candidate("agy.exe", "agy.exe --csrf_token tok"));
+    }
+
+    #[tokio::test]
+    async fn probe_port_starts_with_tls_client_hello_not_plain_http() {
+        use std::io::Read;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let accept_first_byte = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut first = [0u8; 1];
+            stream.read_exact(&mut first).unwrap();
+            first[0]
+        });
+
+        let provider = AntigravityProvider::new();
+        let _ = provider.probe_port(port, "test-csrf").await;
+
+        let first_byte = accept_first_byte.join().unwrap();
+        // 0x16 = TLS Handshake record；若是明文 HTTP POST 第一個 byte 會是 b'P' (0x50)
+        assert_eq!(
+            first_byte, 0x16,
+            "expected TLS ClientHello (0x16) first to avoid Go HTTPS server TLS handshake error spam, got 0x{:02x}",
+            first_byte
+        );
     }
 
     #[test]
