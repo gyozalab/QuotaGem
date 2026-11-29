@@ -472,8 +472,11 @@ fn snapshot_from_groups(groups: Vec<AntigravityQuotaGroup>, last_updated: String
 /// agy 從 1.1.11 起，`-p "/quota"` 在本機直接回答，不開 agent 對話、不花額度、不留對話紀錄。
 /// 更舊的版本會把 "/quota" 當成一般提問丟給模型，每輪都燒額度，所以先擋版本。
 const MIN_AGY_PRINT_QUOTA_VERSION: (u64, u64, u64) = (1, 1, 11);
-const AGY_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
-const AGY_QUOTA_TIMEOUT: Duration = Duration::from_secs(10);
+/// 平常 `--version` 0.3 秒、`/quota` 3 秒，但 agy 自動更新後第一次啟動（新的 240MB 執行檔）
+/// 實測 `--version` 超過 5 秒（2026-11-30，agy 1.5.20）。逾時會被節流記成失敗、30 分鐘不重試，
+/// 所以上限放寬到冷啟動也夠；正常情況不會等到。
+const AGY_VERSION_TIMEOUT: Duration = Duration::from_secs(20);
+const AGY_QUOTA_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// CLI 退路的開關。None＝還沒確認版本；Some(true)＝可用；Some(false)＝版本太舊，
 /// 或回了不像唯讀指令的結果。關掉後這次執行期間不再叫，寧可顯示「無法取得」，
