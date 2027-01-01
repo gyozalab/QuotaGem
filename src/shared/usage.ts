@@ -15,9 +15,9 @@ export interface ProviderUsageGroup {
 export interface ProviderUsageSnapshot {
   provider: ProviderId;
   displayName: string;
-  sessionPercent: number;
+  sessionPercent: number | null;
   sessionResetAt: number | string | Date | null;
-  weeklyPercent: number;
+  weeklyPercent: number | null;
   weeklyResetAt: number | string | Date | null;
   lastUpdated: string;
   health?: ProviderHealth;
@@ -261,4 +261,40 @@ export function formatDateParts({
   }
 
   return `${year}-${month}-${day}`;
+}
+
+export interface CompactQuotaWindow {
+  kind: "session" | "weekly";
+  track: NormalizedUsageTrack;
+}
+
+export function isUsageTrackAvailable(
+  track: NormalizedUsageTrack,
+  language: WidgetLanguage,
+): boolean {
+  if (!Number.isFinite(track.percent)) {
+    return false;
+  }
+  const isUnavailableReset =
+    track.resetLabel === t(language, "unavailable") ||
+    track.resetLabel === t("en", "unavailable") ||
+    track.resetLabel === t("zh-TW", "unavailable");
+  if (track.percent === 0 && isUnavailableReset) {
+    return false;
+  }
+  return true;
+}
+
+export function selectCompactQuotaWindow(
+  session: NormalizedUsageTrack,
+  weekly: NormalizedUsageTrack,
+  language: WidgetLanguage,
+): CompactQuotaWindow | null {
+  if (isUsageTrackAvailable(session, language)) {
+    return { kind: "session", track: session };
+  }
+  if (isUsageTrackAvailable(weekly, language)) {
+    return { kind: "weekly", track: weekly };
+  }
+  return null;
 }

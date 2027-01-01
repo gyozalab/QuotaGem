@@ -388,6 +388,112 @@ describe("UsagePanel", () => {
     expect(weeklyRow).toHaveTextContent("95%");
     expect(weeklyRow).toHaveTextContent("↻ 06/30 08:00 UTC");
   });
+
+  it("automatically selects 5hr or weekly quota in compact mode and handles unavailable and refresh transitions", async () => {
+    const { UsagePanel } = await import("./UsagePanel");
+    const { normalizeProviderUsage } = await import("../shared/usage");
+
+    const buildProvider = (
+      sessionPercent: number | null,
+      sessionResetAt: number | string | Date | null,
+      weeklyPercent: number | null,
+      weeklyResetAt: number | string | Date | null,
+    ) =>
+      normalizeProviderUsage(
+        {
+          provider: "claude",
+          displayName: "Claude",
+          health: "available",
+          sessionPercent: sessionPercent as number,
+          sessionResetAt,
+          weeklyPercent: weeklyPercent as number,
+          weeklyResetAt,
+          lastUpdated: "2026-06-21T12:00:00.000Z",
+        },
+        {
+          language: "en",
+          timeDisplay: "utc",
+          timeFormat: "24h",
+        },
+      );
+
+    const future5h = Math.floor(Date.now() / 1000) + 2 * 3600;
+    const futureWeek = Math.floor(Date.now() / 1000) + 3 * 86400;
+
+    // 1) Both 5hr and weekly available -> displays 5hr
+    const bothAvailable = buildProvider(35, future5h, 78, futureWeek);
+    const { rerender } = render(
+      <UsagePanel
+        mode="compact"
+        providers={[bothAvailable]}
+        language="en"
+        loading={false}
+        lastUpdatedLabel="Updated just now"
+      />,
+    );
+
+    let ring = screen.getByRole("img");
+    expect(ring).toHaveAttribute("data-quota-window", "session");
+    expect(ring).toHaveTextContent("35%");
+    expect(ring.getAttribute("title")).toContain("5h 35%");
+    expect(ring.getAttribute("title")).toContain(bothAvailable.session.resetLabel);
+
+    // 2) Refresh: 5hr unavailable, weekly available -> falls back to weekly with no stale 5hr state
+    const weeklyOnly = buildProvider(0, null, 78, futureWeek);
+    rerender(
+      <UsagePanel
+        mode="compact"
+        providers={[weeklyOnly]}
+        language="en"
+        loading={false}
+        lastUpdatedLabel="Updated just now"
+      />,
+    );
+
+    ring = screen.getByRole("img");
+    expect(ring).toHaveAttribute("data-quota-window", "weekly");
+    expect(ring).toHaveTextContent("78%");
+    expect(ring).not.toHaveTextContent("0%");
+    expect(ring.getAttribute("title")).toContain("Weekly 78%");
+    expect(ring.getAttribute("title")).toContain(weeklyOnly.weekly.resetLabel);
+    expect(ring.getAttribute("title")).not.toContain("5h ");
+
+    // 3) Refresh: neither 5hr nor weekly available -> clear unavailable state
+    const neitherAvailable = buildProvider(0, null, 0, null);
+    rerender(
+      <UsagePanel
+        mode="compact"
+        providers={[neitherAvailable]}
+        language="en"
+        loading={false}
+        lastUpdatedLabel="Updated just now"
+      />,
+    );
+
+    ring = screen.getByRole("img");
+    expect(ring).toHaveClass("compact-ring--off");
+    expect(ring).toHaveAttribute("data-quota-window", "unavailable");
+    expect(ring).toHaveTextContent("—");
+    expect(ring.querySelectorAll(".compact-ring__fill")).toHaveLength(0);
+
+    // 4) Refresh: 5hr recovers -> switches cleanly back to 5hr
+    const recovered = buildProvider(19, future5h, 78, futureWeek);
+    rerender(
+      <UsagePanel
+        mode="compact"
+        providers={[recovered]}
+        language="en"
+        loading={false}
+        lastUpdatedLabel="Updated just now"
+      />,
+    );
+
+    ring = screen.getByRole("img");
+    expect(ring).not.toHaveClass("compact-ring--off");
+    expect(ring).toHaveAttribute("data-quota-window", "session");
+    expect(ring).toHaveTextContent("19%");
+    expect(ring.getAttribute("title")).toContain("5h 19%");
+  });
 });
 
 describe("stripYear", () => {
