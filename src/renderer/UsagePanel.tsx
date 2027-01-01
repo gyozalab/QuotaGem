@@ -1,9 +1,11 @@
 import type { Ref } from "react";
 
 import { t, type WidgetLanguage } from "../shared/i18n";
-import type {
-  NormalizedProviderUsage,
-  NormalizedUsageTrack,
+import {
+  isUsageTrackAvailable,
+  selectCompactQuotaWindow,
+  type NormalizedProviderUsage,
+  type NormalizedUsageTrack,
 } from "../shared/usage";
 
 export interface UsagePanelProps {
@@ -335,29 +337,62 @@ function CompactRing({
     );
   }
 
-  // 小面板圓環顯示「五小時」額度（session track）；每週用量保留在 hover tooltip。
-  const value = provider.session.percent;
+  // 小面板圓環依可用額度自動選擇 5 小時或每週用量；兩者皆不可用時顯示不可用狀態。
+  const selected = unavailable
+    ? null
+    : selectCompactQuotaWindow(provider.session, provider.weekly, language);
+  const isOff = selected === null;
+  const value = selected ? selected.track.percent : 0;
   const level = getUsageLevel(value);
-  const title = unavailable
-    ? `${provider.displayName} · ${t(language, "unavailable")}`
-    : `${provider.displayName} · ${t(language, "fiveHourShort")} ${Math.round(
-        provider.session.percent,
-      )}% · ${t(language, "weeklyShort")} ${Math.round(provider.weekly.percent)}%`;
+
+  const formatWindowSummary = (
+    kind: "session" | "weekly",
+    track: NormalizedUsageTrack,
+  ) => {
+    const shortLabel = t(
+      language,
+      kind === "session" ? "fiveHourShort" : "weeklyShort",
+    );
+    const hasReset =
+      Boolean(track.resetLabel) &&
+      track.resetLabel !== t(language, "unavailable") &&
+      track.resetLabel !== t("en", "unavailable") &&
+      track.resetLabel !== t("zh-TW", "unavailable");
+    return hasReset
+      ? `${shortLabel} ${Math.round(track.percent)}% (${track.resetLabel})`
+      : `${shortLabel} ${Math.round(track.percent)}%`;
+  };
+
+  let title = `${provider.displayName} · ${t(language, "unavailable")}`;
+  if (selected) {
+    const secondaryKind = selected.kind === "session" ? "weekly" : "session";
+    const secondaryTrack =
+      selected.kind === "session" ? provider.weekly : provider.session;
+    const parts = [formatWindowSummary(selected.kind, selected.track)];
+    if (isUsageTrackAvailable(secondaryTrack, language)) {
+      parts.push(formatWindowSummary(secondaryKind, secondaryTrack));
+    }
+    title = `${provider.displayName} · ${parts.join(" · ")}`;
+  }
 
   return (
     <div
-      className={`compact-ring${unavailable ? " compact-ring--off" : ""}`}
+      className={`compact-ring${isOff ? " compact-ring--off" : ""}`}
+      data-quota-window={selected ? selected.kind : "unavailable"}
       role="img"
       aria-label={
-        unavailable
+        isOff
           ? `${provider.displayName} ${t(language, "unavailable")}`
-          : `${provider.displayName} ${Math.round(value)}%`
+          : `${provider.displayName} ${t(
+              language,
+              selected.kind === "session" ? "fiveHourShort" : "weeklyShort",
+            )} ${Math.round(value)}%`
       }
       title={title}
     >
       <svg className="compact-ring__svg" viewBox="0 0 50 50" aria-hidden="true">
         <circle className="compact-ring__track" cx="25" cy="25" r="20" />
-        {!unavailable && (
+        {!isOff && (
           <circle
             className={`compact-ring__fill compact-ring__fill--${level}`}
             cx="25"
@@ -371,7 +406,7 @@ function CompactRing({
         )}
       </svg>
       <span className="compact-ring__value">
-        {unavailable ? "—" : `${Math.round(value)}%`}
+        {isOff ? "—" : `${Math.round(value)}%`}
       </span>
     </div>
   );
@@ -392,44 +427,80 @@ function SplitRing({
     groups.find((group) => group.label.toLowerCase().startsWith("gemini")) ??
     groups[0];
   const others = groups.find((group) => group !== gemini) ?? groups[1];
-  // 雙環各自顯示該群組的「五小時」額度（session）；每週退到 hover tooltip。
-  const geminiValue = gemini.session.percent;
-  const othersValue = others.session.percent;
+  // 雙環各自優先顯示 5 小時額度，若不可用則自動回退至每週額度。
+  const geminiSelected = unavailable
+    ? null
+    : selectCompactQuotaWindow(gemini.session, gemini.weekly, language);
+  const othersSelected = unavailable
+    ? null
+    : selectCompactQuotaWindow(others.session, others.weekly, language);
+  const isOff = unavailable || (!geminiSelected && !othersSelected);
+  const geminiValue = geminiSelected ? geminiSelected.track.percent : 0;
+  const othersValue = othersSelected ? othersSelected.track.percent : 0;
   const geminiLevel = getUsageLevel(geminiValue);
   const othersLevel = getUsageLevel(othersValue);
   // 用實際比對到的群組名，畸形資料（沒有 gemini 群組時 fallback groups[0]）才不會被誤標成 Gemini/Others。
   const geminiLabel = getExpandedGroupLabel(gemini.label);
   const othersLabel = getExpandedGroupLabel(others.label);
 
-  const title = unavailable
+  const formatGroupSummary = (
+    groupLabel: string,
+    group: NonNullable<NormalizedProviderUsage["groups"]>[number],
+    selected: ReturnType<typeof selectCompactQuotaWindow>,
+  ) => {
+    if (!selected) {
+      return `${groupLabel} · ${t(language, "unavailable")}`;
+    }
+    const parts: string[] = [];
+    const pushTrack = (
+      kind: "session" | "weekly",
+      track: NormalizedUsageTrack,
+    ) => {
+      const shortLabel = t(
+        language,
+        kind === "session" ? "fiveHourShort" : "weeklyShort",
+      );
+      parts.push(`${shortLabel} ${Math.round(track.percent)}%`);
+    };
+    pushTrack(selected.kind, selected.track);
+    const secondaryKind = selected.kind === "session" ? "weekly" : "session";
+    const secondaryTrack =
+      selected.kind === "session" ? group.weekly : group.session;
+    if (isUsageTrackAvailable(secondaryTrack, language)) {
+      pushTrack(secondaryKind, secondaryTrack);
+    }
+    return `${groupLabel} · ${parts.join(" · ")}`;
+  };
+
+  const title = isOff
     ? `${provider.displayName} · ${t(language, "unavailable")}`
-    : `${provider.displayName}\n${geminiLabel} · ${t(language, "fiveHourShort")} ${Math.round(
-        gemini.session.percent,
-      )}% · ${t(language, "weeklyShort")} ${Math.round(
-        gemini.weekly.percent,
-      )}%\n${othersLabel} · ${t(language, "fiveHourShort")} ${Math.round(
-        others.session.percent,
-      )}% · ${t(language, "weeklyShort")} ${Math.round(others.weekly.percent)}%`;
+    : `${provider.displayName}\n${formatGroupSummary(
+        geminiLabel,
+        gemini,
+        geminiSelected,
+      )}\n${formatGroupSummary(othersLabel, others, othersSelected)}`;
 
   return (
     <div
       className={`compact-ring compact-ring--split${
-        unavailable ? " compact-ring--off" : ""
+        isOff ? " compact-ring--off" : ""
       }`}
       role="img"
       aria-label={
-        unavailable
+        isOff
           ? `${provider.displayName} ${t(language, "unavailable")}`
-          : `${geminiLabel} ${Math.round(geminiValue)}%, ${othersLabel} ${Math.round(
-              othersValue,
-            )}%`
+          : `${geminiLabel} ${
+              geminiSelected ? `${Math.round(geminiValue)}%` : t(language, "unavailable")
+            }, ${othersLabel} ${
+              othersSelected ? `${Math.round(othersValue)}%` : t(language, "unavailable")
+            }`
       }
       title={title}
     >
       <svg className="compact-ring__svg" viewBox="0 0 50 50" aria-hidden="true">
         <path className="compact-ring__track" d="M25,5 A20,20 0 0 0 25,45" />
         <path className="compact-ring__track" d="M25,5 A20,20 0 0 1 25,45" />
-        {!unavailable && (
+        {geminiSelected && (
           <path
             className={`compact-ring__fill compact-ring__fill--${geminiLevel}`}
             d="M25,5 A20,20 0 0 0 25,45"
@@ -438,7 +509,7 @@ function SplitRing({
             } ${RING_HALF}`}
           />
         )}
-        {!unavailable && (
+        {othersSelected && (
           <path
             className={`compact-ring__fill compact-ring__fill--${othersLevel}`}
             d="M25,5 A20,20 0 0 1 25,45"
@@ -455,15 +526,15 @@ function SplitRing({
           y2="33"
         />
       </svg>
-      {unavailable ? (
+      {isOff ? (
         <span className="compact-ring__value">—</span>
       ) : (
         <>
           <span className="compact-ring__value compact-ring__value--gemini">
-            {Math.round(geminiValue)}
+            {geminiSelected ? Math.round(geminiValue) : "—"}
           </span>
           <span className="compact-ring__value compact-ring__value--others">
-            {Math.round(othersValue)}
+            {othersSelected ? Math.round(othersValue) : "—"}
           </span>
         </>
       )}
